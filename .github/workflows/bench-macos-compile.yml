@@ -8,6 +8,8 @@ jobs:
   bench:
     name: bench (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
     strategy:
       fail-fast: false
       matrix:
