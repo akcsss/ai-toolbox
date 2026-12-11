@@ -2,6 +2,7 @@ name: Bench Compile Compare
 
 on:
   workflow_dispatch:
+  push:
 
 jobs:
   bench:
