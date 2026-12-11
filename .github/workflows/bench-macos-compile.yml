@@ -1,66 +1,173 @@
-name: Bench Compile Compare
+name: Bench macOS 26 One Runner
 
 on:
-  workflow_dispatch:
   push:
+    branches: ["bench/macos-26-one-runner"]
+  workflow_dispatch:
 
 jobs:
-  bench:
-    name: bench (${{ matrix.name }})
-    runs-on: ${{ matrix.runner }}
+  sequential:
+    name: sequential
+    runs-on: macos-26
+    timeout-minutes: 240
     env:
       NODE_OPTIONS: --max-old-space-size=4096
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-22.04
-            name: linux-x64
-          - runner: ubuntu-22.04-arm
-            name: linux-arm64
-          - runner: macos-latest
-            name: macos-arm64
-          - runner: macos-15-intel
-            name: macos-x64
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
+      - uses: actions/checkout@v4
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Install pnpm
-        uses: pnpm/action-setup@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 22
-
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            librsvg2-dev \
-            patchelf \
-            libssl-dev \
-            libgtk-3-dev \
-            libayatana-appindicator3-dev
-
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-
-      # Compile-only comparison: frontend build + Rust release build, no
-      # .app/.dmg/nsis/deb bundling, no code signing.
-      - name: Time tauri build (no bundle)
+      - run: pnpm install --frozen-lockfile
+      - name: Runner information
         shell: bash
         run: |
-          set -o pipefail
+          sw_vers
+          uname -m
+          sysctl -n hw.ncpu
+          sysctl -n machdep.cpu.brand_string || true
+          xcodebuild -version || true
+          rustc -vV
+      - name: Time sequential builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          total_start=$(date +%s)
+          a_start=$(date +%s)
+          pnpm tauri build --no-bundle --target aarch64-apple-darwin > arm64.log 2>&1 || { tail -100 arm64.log; exit 1; }
+          a_end=$(date +%s)
+          x_start=$(date +%s)
+          pnpm tauri build --no-bundle --target x86_64-apple-darwin > x64.log 2>&1 || { tail -100 x64.log; exit 1; }
+          x_end=$(date +%s)
+          total_end=$(date +%s)
+          echo "BENCH_RESULT mode=sequential arm64=$((a_end-a_start)) x64=$((x_end-x_start)) total=$((total_end-total_start))"
+          echo "### sequential: arm64 $((a_end-a_start))s, x64 $((x_end-x_start))s, total $((total_end-total_start))s" >> "$GITHUB_STEP_SUMMARY"
+
+  concurrent:
+    name: concurrent
+    runs-on: macos-26
+    timeout-minutes: 240
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: arm
+      - uses: actions/checkout@v4
+        with:
+          path: x64
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install frontend dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd arm && pnpm install --frozen-lockfile)
+          (cd x64 && pnpm install --frozen-lockfile)
+      - name: Runner information
+        shell: bash
+        run: |
+          sw_vers
+          uname -m
+          sysctl -n hw.ncpu
+          sysctl -n machdep.cpu.brand_string || true
+          xcodebuild -version || true
+          rustc -vV
+      - name: Time concurrent builds
+        shell: bash
+        run: |
+          set -uo pipefail
+          workspace="$GITHUB_WORKSPACE"
+          total_start=$(date +%s)
+
+          (
+            cd "$workspace/arm"
+            start=$(date +%s)
+            pnpm tauri build --no-bundle --target aarch64-apple-darwin > "$workspace/arm64.log" 2>&1
+            rc=$?
+            end=$(date +%s)
+            echo "$((end - start))" > "$workspace/arm64.secs"
+            echo "$rc" > "$workspace/arm64.rc"
+            exit 0
+          ) &
+          pid_arm=$!
+
+          (
+            cd "$workspace/x64"
+            start=$(date +%s)
+            pnpm tauri build --no-bundle --target x86_64-apple-darwin > "$workspace/x64.log" 2>&1
+            rc=$?
+            end=$(date +%s)
+            echo "$((end - start))" > "$workspace/x64.secs"
+            echo "$rc" > "$workspace/x64.rc"
+            exit 0
+          ) &
+          pid_x64=$!
+
+          wait "$pid_arm" || true
+          wait "$pid_x64" || true
+          total_end=$(date +%s)
+          total=$((total_end - total_start))
+          arm_secs=$(cat "$workspace/arm64.secs" 2>/dev/null || echo 0)
+          x64_secs=$(cat "$workspace/x64.secs" 2>/dev/null || echo 0)
+          rc_arm=$(cat "$workspace/arm64.rc" 2>/dev/null || echo 1)
+          rc_x64=$(cat "$workspace/x64.rc" 2>/dev/null || echo 1)
+          max_secs=$arm_secs
+          [ "$x64_secs" -gt "$max_secs" ] && max_secs=$x64_secs
+
+          if [ "$rc_arm" -ne 0 ] || [ "$rc_x64" -ne 0 ]; then
+            echo "arm64 rc=$rc_arm x64 rc=$rc_x64"
+            tail -100 "$workspace/arm64.log" || true
+            tail -100 "$workspace/x64.log" || true
+            exit 1
+          fi
+
+          echo "BENCH_RESULT mode=concurrent arm64=${arm_secs} x64=${x64_secs} total=${total} max=${max_secs}"
+          echo "### concurrent: arm64 ${arm_secs}s, x64 ${x64_secs}s, total ${total}s, max ${max_secs}s" >> "$GITHUB_STEP_SUMMARY"
+
+  universal:
+    name: universal
+    runs-on: macos-26
+    timeout-minutes: 240
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: pnpm install --frozen-lockfile
+      - name: Runner information
+        shell: bash
+        run: |
+          sw_vers
+          uname -m
+          sysctl -n hw.ncpu
+          sysctl -n machdep.cpu.brand_string || true
+          xcodebuild -version || true
+          rustc -vV
+      - name: Time universal build
+        shell: bash
+        run: |
+          set -euo pipefail
           start=$(date +%s)
-          pnpm tauri build --no-bundle 2>&1 | tee build.log
+          pnpm tauri build --no-bundle --target universal-apple-darwin > universal.log 2>&1 || { tail -100 universal.log; exit 1; }
           end=$(date +%s)
           secs=$((end - start))
-          echo "BENCH_RESULT runner=${{ matrix.name }} seconds=$secs"
-          echo "### ${{ matrix.name }}: ${secs}s" >> "$GITHUB_STEP_SUMMARY"
+          echo "BENCH_RESULT mode=universal total=${secs}"
+          echo "### universal: ${secs}s" >> "$GITHUB_STEP_SUMMARY"
