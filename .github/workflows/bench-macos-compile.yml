@@ -1,0 +1,63 @@
+name: Bench Compile Compare
+
+on:
+  workflow_dispatch:
+
+jobs:
+  bench:
+    name: bench (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            name: linux-x64
+          - runner: ubuntu-22.04-arm
+            name: linux-arm64
+          - runner: macos-latest
+            name: macos-arm64
+          - runner: macos-15-intel
+            name: macos-x64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Compile-only comparison: frontend build + Rust release build, no
+      # .app/.dmg/nsis/deb bundling, no code signing.
+      - name: Time tauri build (no bundle)
+        shell: bash
+        run: |
+          set -o pipefail
+          start=$(date +%s)
+          pnpm tauri build --no-bundle 2>&1 | tee build.log
+          end=$(date +%s)
+          secs=$((end - start))
+          echo "BENCH_RESULT runner=${{ matrix.name }} seconds=$secs"
+          echo "### ${{ matrix.name }}: ${secs}s" >> "$GITHUB_STEP_SUMMARY"
